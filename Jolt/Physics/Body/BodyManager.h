@@ -5,8 +5,13 @@
 #pragma once
 
 #include <Jolt/Physics/Body/Body.h>
+#include <Jolt/Physics/Body/BodyStorage.h>
 #include <Jolt/Core/Mutex.h>
 #include <Jolt/Core/MutexArray.h>
+
+JPH_SUPPRESS_WARNINGS_STD_BEGIN
+#include <memory>
+JPH_SUPPRESS_WARNINGS_STD_END
 
 JPH_NAMESPACE_BEGIN
 
@@ -48,11 +53,64 @@ class JPH_EXPORT BodyManager : public NonCopyable
 public:
 	JPH_OVERRIDE_NEW_DELETE
 
-	/// Destructor
-									~BodyManager();
+	/// ECS-owned data; solver locks and broadphase bookkeeping are rebuilt when reattaching.
+	/// The state must outlive the BodyManager (and therefore the PhysicsSystem).
+	class JPH_EXPORT State : public NonCopyable
+	{
+	public:
+		JPH_OVERRIDE_NEW_DELETE
+								~State();
 
-	/// Initialize the manager
-	void							Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhaseLayerInterface &inLayerInterface);
+		/// Supply an ECS-owned pool before the first Init. It must outlive State's destructor.
+		void					SetBodyStorage(BodyStorage *inStorage)
+		{
+			if (!mBodySequenceNumbers.empty() || !mBodies.empty())
+			{
+				JPH_ASSERT(false, "Body storage cannot change after initialization");
+				return;
+			}
+			mBodyStorage = inStorage;
+		}
+		const Body *		TryGetBody(const BodyID &inID) const
+		{
+			uint32 index = inID.GetIndex();
+			if (index >= mBodies.size())
+				return nullptr;
+			const Body *body = mBodies[index];
+			return BodyManager::sIsValidBodyPointer(body) && body->GetID() == inID? body : nullptr;
+		}
+		uint				GetNumBodies() const							{ return mNumBodies; }
+
+	private:
+		friend class BodyManager;
+		BodyVector			mBodies;
+		uint				mNumBodies = 0;
+		uintptr_t			mBodyIDFreeListStart = ~uintptr_t(0);
+		Array<uint8>			mBodySequenceNumbers;
+		BodyID *			mActiveBodies[cBodyTypeCount] = { };
+		atomic<uint32>		mNumActiveBodies[cBodyTypeCount] = { };
+		uint32				mNumActiveCCDBodies = 0;
+		BodyIDVector		mBodiesCacheInvalid;
+		const BroadPhaseLayerInterface *mBroadPhaseLayerInterface = nullptr;
+		BodyStorage *		mBodyStorage = nullptr;
+	};
+
+	/// The default constructor creates private storage for standalone BodyManager users.
+									BodyManager();
+
+	/// Borrow external storage; only locks and callbacks are local to this solver.
+	explicit						BodyManager(State &ioState);
+
+	/// Destructor; stored bodies and arrays are freed by State, not by the solver.
+									~BodyManager() = default;
+
+	/// Initialize solver-side locks, and the external state only on first attachment.
+	void							Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhaseLayerInterface &inLayerInterface, bool inInitializeState = true);
+
+	/// Rebuild transient active-body bookkeeping and AABBs after an ECS restore or system reattachment.
+	/// Outputs the bodies formerly in the broadphase and clears their membership bit so a new broadphase
+	/// can insert them. Call only when Update and all body writers/queries have stopped.
+	void							PrepareForBroadPhaseRebuild(BodyIDVector &outInBroadPhase);
 
 	/// Gets the current amount of bodies that are in the body manager
 	uint							GetNumBodies() const;
@@ -329,18 +387,21 @@ private:
 	JPH_INLINE Body *				RemoveBodyInternal(const BodyID &inBodyID);
 
 	/// Helper function to delete a body (which could actually be a BodyWithMotionProperties)
-	inline static void				sDeleteBody(Body *inBody);
+	inline static void				sDeleteBody(Body *inBody, BodyStorage *inStorage);
 
 #if defined(JPH_DEBUG) && defined(JPH_ENABLE_ASSERTS)
 	/// Function to check that the free list is not corrupted
 	void							ValidateFreeList() const;
 #endif // defined(JPH_DEBUG) && _defined(JPH_ENABLE_ASSERTS)
 
+	/// Present only for standalone BodyManager users; otherwise the ECS owns State.
+	std::unique_ptr<State>		mOwnedState;
+
 	/// List of pointers to all bodies. Contains invalid pointers for deleted bodies, check with sIsValidBodyPointer. Note that this array is reserved to the max bodies that is passed in the Init function so that adding bodies will not reallocate the array.
-	BodyVector						mBodies;
+	BodyVector &				mBodies;
 
 	/// Current number of allocated bodies
-	uint							mNumBodies = 0;
+	uint &						mNumBodies;
 
 	/// Indicates that there are no more freed body IDs
 	static constexpr uintptr_t		cBodyIDFreeListEnd = ~uintptr_t(0);
@@ -352,7 +413,7 @@ private:
 	static constexpr uint			cFreedBodyIndexShift = 1;
 
 	/// Index of first entry in mBodies that is unused
-	uintptr_t						mBodyIDFreeListStart = cBodyIDFreeListEnd;
+	uintptr_t &				mBodyIDFreeListStart;
 
 	/// Protects mBodies array (but not the bodies it points to), mNumBodies and mBodyIDFreeListStart
 	mutable Mutex					mBodiesMutex;
@@ -362,31 +423,34 @@ private:
 	mutable BodyMutexes				mBodyMutexes;
 
 	/// List of next sequence number for a body ID
-	Array<uint8>					mBodySequenceNumbers;
+	Array<uint8> &				mBodySequenceNumbers;
 
 	/// Mutex that protects the mActiveBodies array
 	mutable Mutex					mActiveBodiesMutex;
 
 	/// List of all active dynamic bodies (size is equal to max amount of bodies)
-	BodyID *						mActiveBodies[cBodyTypeCount] = { };
+	BodyID *(&mActiveBodies)[cBodyTypeCount];
 
 	/// How many bodies there are in the list of active bodies
-	atomic<uint32>					mNumActiveBodies[cBodyTypeCount] = { };
+	atomic<uint32> (&mNumActiveBodies)[cBodyTypeCount];
 
 	/// How many of the active bodies have continuous collision detection enabled
-	uint32							mNumActiveCCDBodies = 0;
+	uint32 &						mNumActiveCCDBodies;
 
 	/// Mutex that protects the mBodiesCacheInvalid array
 	mutable Mutex					mBodiesCacheInvalidMutex;
 
 	/// List of all bodies that should have their cache invalidated
-	BodyIDVector					mBodiesCacheInvalid;
+	BodyIDVector &				mBodiesCacheInvalid;
 
 	/// Listener that is notified whenever a body is activated/deactivated
 	BodyActivationListener *		mActivationListener = nullptr;
 
 	/// Cached broadphase layer interface
-	const BroadPhaseLayerInterface *mBroadPhaseLayerInterface = nullptr;
+	const BroadPhaseLayerInterface *&mBroadPhaseLayerInterface;
+
+	/// Optional owner of body memory; not used during simulation.
+	BodyStorage *&				mBodyStorage;
 
 #ifdef JPH_ENABLE_ASSERTS
 	static bool						sGetOverrideAllowActivation();

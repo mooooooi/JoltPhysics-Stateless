@@ -34,14 +34,18 @@ class JPH_EXPORT ContactConstraintManager : public NonCopyable
 public:
 	JPH_OVERRIDE_NEW_DELETE
 
-	/// Constructor
-	explicit					ContactConstraintManager(const PhysicsSettings &inPhysicsSettings);
+	class State;
+
+	/// The solver borrows the ECS-owned contact history for its entire lifetime.
+							ContactConstraintManager(const PhysicsSettings &inPhysicsSettings, State &ioState);
 								~ContactConstraintManager();
 
 	/// Initialize the system.
 	/// @param inMaxBodyPairs Maximum amount of body pairs to process (anything else will fall through the world), this number should generally be much higher than the max amount of contact points as there will be lots of bodies close that are not actually touching
 	/// @param inMaxContactConstraints Maximum amount of contact constraints to process (anything else will fall through the world)
-	void						Init(uint inMaxBodyPairs, uint inMaxContactConstraints);
+	/// @param inInitializeState False when reattaching an existing externally owned cache; solver limits
+	/// are still initialized but the read/write caches and warm-start data are not cleared.
+	void						Init(uint inMaxBodyPairs, uint inMaxContactConstraints, bool inInitializeState = true);
 
 	/// Listener that is notified whenever a contact point between two bodies is added/updated/removed
 	void						SetContactListener(ContactListener *inListener)						{ mContactListener = inListener; }
@@ -424,8 +428,24 @@ private:
 #endif
 	};
 
-	ManifoldCache				mCache[2];									///< We have one cache to read from and one to write to
-	int							mCacheWriteIdx = 0;							///< Which cache we're currently writing to
+public:
+	/// ECS-owned persistent contact history (including both caches and their swap index).
+	/// Non-copyable: ECS snapshots must use a component-aware policy, not memcpy this object.
+	class JPH_EXPORT State : public NonCopyable
+	{
+	public:
+		JPH_OVERRIDE_NEW_DELETE
+								State() { JPH_IF_ENABLE_ASSERTS(mCache[1].Finalize();) }
+
+	private:
+		friend class ContactConstraintManager;
+		ManifoldCache			mCache[2];
+		int						mCacheWriteIdx = 0;
+	};
+
+private:
+	ManifoldCache (&mCache)[2];						///< Borrowed read and write caches
+	int &						mCacheWriteIdx;					///< Borrowed swap index
 	ManifoldCache *				mReadCache = nullptr;						///< The cache we're currently reading from (fixed at the start of the step so that it remains even after we swap mCacheWriteIdx in FinalizeContactCacheAndCallContactPointRemovedCallbacks, valid only during stepping)
 	ManifoldCache *				mWriteCache = nullptr;						///< The cache we're currently writing to (fixed at the start of the step so that it remains even after we swap mCacheWriteIdx in FinalizeContactCacheAndCallContactPointRemovedCallbacks, valid only during stepping)
 

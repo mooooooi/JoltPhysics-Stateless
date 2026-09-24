@@ -177,6 +177,7 @@ set(JOLT_PHYSICS_SRC_FILES
 	${JOLT_PHYSICS_ROOT}/Physics/Body/BodyLockMulti.h
 	${JOLT_PHYSICS_ROOT}/Physics/Body/BodyManager.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Body/BodyManager.h
+	${JOLT_PHYSICS_ROOT}/Physics/Body/BodyStorage.h
 	${JOLT_PHYSICS_ROOT}/Physics/Body/BodyPair.h
 	${JOLT_PHYSICS_ROOT}/Physics/Body/BodyType.h
 	${JOLT_PHYSICS_ROOT}/Physics/Body/MassProperties.cpp
@@ -388,6 +389,7 @@ set(JOLT_PHYSICS_SRC_FILES
 	${JOLT_PHYSICS_ROOT}/Physics/PhysicsStepListener.h
 	${JOLT_PHYSICS_ROOT}/Physics/PhysicsSystem.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/PhysicsSystem.h
+	${JOLT_PHYSICS_ROOT}/Physics/PhysicsWorldState.h
 	${JOLT_PHYSICS_ROOT}/Physics/PhysicsUpdateContext.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/PhysicsUpdateContext.h
 	${JOLT_PHYSICS_ROOT}/Physics/Ragdoll/Ragdoll.cpp

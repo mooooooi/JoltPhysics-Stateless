@@ -70,39 +70,106 @@ static const Color cColorSoftBodyCollide = Color::sGetDistinctColor(21);
 static const Color cColorSoftBodySimulate = Color::sGetDistinctColor(22);
 static const Color cColorSoftBodyFinalize = Color::sGetDistinctColor(23);
 
+PhysicsSystem::PhysicsSystem() :
+	mOwnedState(new PhysicsWorldState),
+	mState(*mOwnedState),
+	mBodyManager(mState.mBodyState),
+	mPhysicsSettings(mState.mPhysicsSettings),
+	mContactManager(mPhysicsSettings, mState.mContactState),
+	mConstraintManager(mState.mConstraintState JPH_IF_ENABLE_ASSERTS(, &mBodyManager)),
+	mGravity(mState.mGravity),
+	mPreviousStepDeltaTime(mState.mPreviousStepDeltaTime)
+{
+}
+
+PhysicsSystem::PhysicsSystem(PhysicsWorldState &ioState) :
+	mState(ioState),
+	mBodyManager(mState.mBodyState),
+	mPhysicsSettings(mState.mPhysicsSettings),
+	mContactManager(mPhysicsSettings, mState.mContactState),
+	mConstraintManager(mState.mConstraintState JPH_IF_ENABLE_ASSERTS(, &mBodyManager)),
+	mGravity(mState.mGravity),
+	mPreviousStepDeltaTime(mState.mPreviousStepDeltaTime)
+{
+}
+
 PhysicsSystem::~PhysicsSystem()
 {
-	// Remove broadphase
 	delete mBroadPhase;
+	if (mBroadPhase != nullptr)
+		mState.mAttached = false;
 }
 
 void PhysicsSystem::Init(uint inMaxBodies, uint inNumBodyMutexes, uint inMaxBodyPairs, uint inMaxContactConstraints, const BroadPhaseLayerInterface &inBroadPhaseLayerInterface, const ObjectVsBroadPhaseLayerFilter &inObjectVsBroadPhaseLayerFilter, const ObjectLayerPairFilter &inObjectLayerPairFilter)
 {
-	// Clamp max bodies
+	// A state can be attached to only one system. Repeated Init on a system is unsupported.
+	if (mBroadPhase != nullptr || mState.mAttached)
+	{
+		JPH_ASSERT(false, "This physics world is already attached");
+		return;
+	}
 	uint max_bodies = min(inMaxBodies, cMaxBodiesLimit);
-	JPH_ASSERT(max_bodies == inMaxBodies, "Cannot support this many bodies!");
+	if (max_bodies != inMaxBodies)
+	{
+		JPH_ASSERT(false, "Cannot support this many bodies!");
+		return;
+	}
 
 	mObjectVsBroadPhaseLayerFilter = &inObjectVsBroadPhaseLayerFilter;
 	mObjectLayerPairFilter = &inObjectLayerPairFilter;
 
-	// Initialize body manager
-	mBodyManager.Init(max_bodies, inNumBodyMutexes, inBroadPhaseLayerInterface);
+	if (!mState.mInitialized)
+	{
+		mBodyManager.Init(max_bodies, inNumBodyMutexes, inBroadPhaseLayerInterface, true);
+		mContactManager.Init(inMaxBodyPairs, inMaxContactConstraints, true);
+		mState.mMaxBodies = max_bodies;
+		mState.mMaxBodyPairs = inMaxBodyPairs;
+		mState.mMaxContactConstraints = inMaxContactConstraints;
+		mState.mInitialized = true;
+	}
+	else
+	{
+		// The new solver is just another view of the same world; never reset the persistent
+		// body, contact, constraint or warm-start data when attaching it.
+		if (mState.mMaxBodies != max_bodies || mState.mMaxBodyPairs != inMaxBodyPairs || mState.mMaxContactConstraints != inMaxContactConstraints || &mBodyManager.GetBroadPhaseLayerInterface() != &inBroadPhaseLayerInterface)
+		{
+			JPH_ASSERT(false, "Reattach with the same capacities and broadphase layer interface");
+			return;
+		}
+		mBodyManager.Init(max_bodies, inNumBodyMutexes, inBroadPhaseLayerInterface, false);
+		mContactManager.Init(inMaxBodyPairs, inMaxContactConstraints, false);
+	}
+	mState.mAttached = true;
 
-	// Create broadphase
-	mBroadPhase = new BROAD_PHASE();
-	mBroadPhase->Init(&mBodyManager, inBroadPhaseLayerInterface);
-
-	// Init contact constraint manager
-	mContactManager.Init(inMaxBodyPairs, inMaxContactConstraints);
-
-	// Init islands builder
 	mIslandBuilder.Init(max_bodies);
+	RebuildDerivedState();
+}
 
-	// Initialize body interface
+void PhysicsSystem::RebuildDerivedState()
+{
+	if (!mState.mAttached)
+	{
+		JPH_ASSERT(false, "Call Init before rebuilding derived state");
+		return;
+	}
+
+	// The tree is merely an index into the externally held bodies. Discard it on rollback
+	// instead of leaking broadphase history into the next simulation step.
+	delete mBroadPhase;
+	mBroadPhase = new BROAD_PHASE();
+	mBroadPhase->Init(&mBodyManager, mBodyManager.GetBroadPhaseLayerInterface());
+
+	BodyIDVector in_broadphase;
+	mBodyManager.PrepareForBroadPhaseRebuild(in_broadphase);
+	if (!in_broadphase.empty())
+	{
+		BroadPhase::AddState state = mBroadPhase->AddBodiesPrepare(in_broadphase.data(), (int)in_broadphase.size());
+		mBroadPhase->AddBodiesFinalize(in_broadphase.data(), (int)in_broadphase.size(), state);
+	}
+
+	// Both query/command interfaces contain a pointer to the old broadphase.
 	mBodyInterfaceLocking.Init(mBodyLockInterfaceLocking, mBodyManager, *mBroadPhase);
 	mBodyInterfaceNoLock.Init(mBodyLockInterfaceNoLock, mBodyManager, *mBroadPhase);
-
-	// Initialize narrow phase query
 	mNarrowPhaseQueryLocking.Init(mBodyLockInterfaceLocking, *mBroadPhase);
 	mNarrowPhaseQueryNoLock.Init(mBodyLockInterfaceNoLock, *mBroadPhase);
 }

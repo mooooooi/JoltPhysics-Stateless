@@ -73,37 +73,85 @@ public:
 };
 /// @endcond
 
-inline void BodyManager::sDeleteBody(Body *inBody)
+BodyManager::BodyManager() :
+	mOwnedState(new State()),
+	mBodies(mOwnedState->mBodies),
+	mNumBodies(mOwnedState->mNumBodies),
+	mBodyIDFreeListStart(mOwnedState->mBodyIDFreeListStart),
+	mBodySequenceNumbers(mOwnedState->mBodySequenceNumbers),
+	mActiveBodies(mOwnedState->mActiveBodies),
+	mNumActiveBodies(mOwnedState->mNumActiveBodies),
+	mNumActiveCCDBodies(mOwnedState->mNumActiveCCDBodies),
+	mBodiesCacheInvalid(mOwnedState->mBodiesCacheInvalid),
+	mBroadPhaseLayerInterface(mOwnedState->mBroadPhaseLayerInterface),
+	mBodyStorage(mOwnedState->mBodyStorage)
+{
+}
+
+BodyManager::BodyManager(State &ioState) :
+	mBodies(ioState.mBodies),
+	mNumBodies(ioState.mNumBodies),
+	mBodyIDFreeListStart(ioState.mBodyIDFreeListStart),
+	mBodySequenceNumbers(ioState.mBodySequenceNumbers),
+	mActiveBodies(ioState.mActiveBodies),
+	mNumActiveBodies(ioState.mNumActiveBodies),
+	mNumActiveCCDBodies(ioState.mNumActiveCCDBodies),
+	mBodiesCacheInvalid(ioState.mBodiesCacheInvalid),
+	mBroadPhaseLayerInterface(ioState.mBroadPhaseLayerInterface),
+	mBodyStorage(ioState.mBodyStorage)
+{
+}
+
+inline void BodyManager::sDeleteBody(Body *inBody, BodyStorage *inStorage)
 {
 	if (inBody->mMotionProperties != nullptr)
 	{
 		JPH_IF_ENABLE_ASSERTS(inBody->mMotionProperties = nullptr;)
 		if (inBody->IsSoftBody())
 		{
-			inBody->mShape = nullptr; // Release the shape to avoid assertion on shape destruction because of embedded object with refcount > 0
-			delete static_cast<SoftBodyWithMotionPropertiesAndShape *>(inBody);
+			inBody->mShape = nullptr; // Release the embedded shape before destroying it
+			auto *body = static_cast<SoftBodyWithMotionPropertiesAndShape *>(inBody);
+			if (inStorage != nullptr)
+			{
+				body->~SoftBodyWithMotionPropertiesAndShape();
+				inStorage->Free(body, sizeof(SoftBodyWithMotionPropertiesAndShape), alignof(SoftBodyWithMotionPropertiesAndShape));
+			}
+			else
+				delete body;
 		}
 		else
-			delete static_cast<BodyWithMotionProperties *>(inBody);
+		{
+			auto *body = static_cast<BodyWithMotionProperties *>(inBody);
+			if (inStorage != nullptr)
+			{
+				body->~BodyWithMotionProperties();
+				inStorage->Free(body, sizeof(BodyWithMotionProperties), alignof(BodyWithMotionProperties));
+			}
+			else
+				delete body;
+		}
+	}
+	else if (inStorage != nullptr)
+	{
+		inBody->~Body();
+		inStorage->Free(inBody, sizeof(Body), alignof(Body));
 	}
 	else
 		delete inBody;
 }
 
-BodyManager::~BodyManager()
+BodyManager::State::~State()
 {
-	UniqueLock lock(mBodiesMutex JPH_IF_ENABLE_ASSERTS(, this, EPhysicsLockTypes::BodiesList));
-
-	// Destroy any bodies that are still alive
-	for (Body *b : mBodies)
-		if (sIsValidBodyPointer(b))
-			sDeleteBody(b);
+	// The solver is detached before State is destroyed, so there are no active readers.
+	for (Body *body : mBodies)
+		if (BodyManager::sIsValidBodyPointer(body))
+			BodyManager::sDeleteBody(body, mBodyStorage);
 
 	for (BodyID *active_bodies : mActiveBodies)
 		delete [] active_bodies;
 }
 
-void BodyManager::Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhaseLayerInterface &inLayerInterface)
+void BodyManager::Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhaseLayerInterface &inLayerInterface, bool inInitializeState)
 {
 	UniqueLock lock(mBodiesMutex JPH_IF_ENABLE_ASSERTS(, this, EPhysicsLockTypes::BodiesList));
 
@@ -113,24 +161,86 @@ void BodyManager::Init(uint inMaxBodies, uint inNumBodyMutexes, const BroadPhase
 	num_body_mutexes = min(num_body_mutexes, 32U); // TSAN errors out when locking too many mutexes on the same thread, see: https://github.com/google/sanitizers/issues/950
 #endif
 
-	// Allocate the body mutexes
+	// Locks are solver-side, so they need to be initialized on *every* attachment.
 	mBodyMutexes.Init(num_body_mutexes);
 
-	// Allocate space for bodies
-	mBodies.reserve(inMaxBodies);
-
-	// Allocate space for active bodies
-	for (BodyID *&active_bodies : mActiveBodies)
+	if (inInitializeState)
 	{
-		JPH_ASSERT(active_bodies == nullptr);
-		active_bodies = new BodyID [inMaxBodies];
+		mBodies.reserve(inMaxBodies);
+		for (BodyID *&active_bodies : mActiveBodies)
+		{
+			JPH_ASSERT(active_bodies == nullptr);
+			active_bodies = new BodyID [inMaxBodies];
+		}
+		mBodySequenceNumbers.resize(inMaxBodies, 0);
+		mBroadPhaseLayerInterface = &inLayerInterface;
 	}
+	else
+	{
+		JPH_ASSERT(mBodies.capacity() >= inMaxBodies && mBodySequenceNumbers.size() == inMaxBodies);
+		JPH_ASSERT(mBroadPhaseLayerInterface == &inLayerInterface);
+	}
+}
 
-	// Allocate space for sequence numbers
-	mBodySequenceNumbers.resize(inMaxBodies, 0);
+void BodyManager::PrepareForBroadPhaseRebuild(BodyIDVector &outInBroadPhase)
+{
+	// This is a reattachment / ECS-restore operation, not part of a simulation step.
+	// Preserve the existing active-body ordering when the saved indices are valid. Recomputing
+	// the indices from BodyID alone could change the order of work after reattachment.
+	LockAllBodies();
+	{
+		UniqueLock active_lock(mActiveBodiesMutex JPH_IF_ENABLE_ASSERTS(, this, EPhysicsLockTypes::ActiveBodiesList));
+		lock_guard invalid_lock(mBodiesCacheInvalidMutex);
 
-	// Keep layer interface
-	mBroadPhaseLayerInterface = &inLayerInterface;
+		outInBroadPhase.clear();
+		Array<Body *> active[cBodyTypeCount];
+		mBodiesCacheInvalid.clear();
+		for (Body *body : mBodies)
+			if (sIsValidBodyPointer(body))
+			{
+				if ((body->mFlags.load(memory_order_relaxed) & uint8(Body::EFlags::InvalidateContactCache)) != 0)
+					mBodiesCacheInvalid.push_back(body->GetID());
+
+				MotionProperties *mp = body->mMotionProperties;
+				bool was_active = mp != nullptr && mp->mIndexInActiveBodies != Body::cInactiveIndex;
+				if (mp != nullptr)
+					mp->mIslandIndex = Body::cInactiveIndex;
+
+				if (body->IsInBroadPhase())
+				{
+					// The broadphase tree and the AABB are derived from the external body data.
+					body->CalculateWorldSpaceBoundsInternal();
+					body->SetObjectLayerInternal(body->GetObjectLayer(), *mBroadPhaseLayerInterface);
+					outInBroadPhase.push_back(body->GetID());
+					if (was_active)
+						active[int(body->GetBodyType())].push_back(body);
+					body->SetInBroadPhaseInternal(false);
+				}
+				else if (mp != nullptr)
+					mp->mIndexInActiveBodies = Body::cInactiveIndex;
+			}
+
+		mNumActiveCCDBodies = 0;
+		for (int type = 0; type < cBodyTypeCount; ++type)
+		{
+			QuickSort(active[type].begin(), active[type].end(), [](const Body *inLHS, const Body *inRHS) {
+				uint32 lhs_index = inLHS->GetIndexInActiveBodiesInternal();
+				uint32 rhs_index = inRHS->GetIndexInActiveBodiesInternal();
+				return lhs_index != rhs_index? lhs_index < rhs_index : inLHS->GetID() < inRHS->GetID();
+			});
+
+			uint32 count = 0;
+			for (Body *body : active[type])
+			{
+				mActiveBodies[type][count] = body->GetID();
+				body->mMotionProperties->mIndexInActiveBodies = count++;
+				if (body->mMotionProperties->GetMotionQuality() == EMotionQuality::LinearCast)
+					++mNumActiveCCDBodies;
+			}
+			mNumActiveBodies[type].store(count, memory_order_release);
+		}
+	}
+	UnlockAllBodies();
 }
 
 uint BodyManager::GetNumBodies() const
@@ -189,13 +299,17 @@ Body *BodyManager::AllocateBody(const BodyCreationSettings &inBodyCreationSettin
 	Body *body;
 	if (inBodyCreationSettings.HasMassProperties())
 	{
-		BodyWithMotionProperties *bmp = new BodyWithMotionProperties;
+		BodyWithMotionProperties *bmp = mBodyStorage != nullptr?
+			new (mBodyStorage->Allocate(sizeof(BodyWithMotionProperties), alignof(BodyWithMotionProperties))) BodyWithMotionProperties :
+			new BodyWithMotionProperties;
 		body = bmp;
 		body->mMotionProperties = &bmp->mMotionProperties;
 	}
 	else
 	{
-		body = new Body;
+		body = mBodyStorage != nullptr?
+			new (mBodyStorage->Allocate(sizeof(Body), alignof(Body))) Body :
+			new Body;
 	}
 	body->mBodyType = EBodyType::RigidBody;
 	body->ApplyBodyCreationSettings(inBodyCreationSettings, *mBroadPhaseLayerInterface);
@@ -207,7 +321,9 @@ Body *BodyManager::AllocateBody(const BodyCreationSettings &inBodyCreationSettin
 Body *BodyManager::AllocateSoftBody(const SoftBodyCreationSettings &inSoftBodyCreationSettings) const
 {
 	// Fill in basic properties
-	SoftBodyWithMotionPropertiesAndShape *bmp = new SoftBodyWithMotionPropertiesAndShape;
+	SoftBodyWithMotionPropertiesAndShape *bmp = mBodyStorage != nullptr?
+		new (mBodyStorage->Allocate(sizeof(SoftBodyWithMotionPropertiesAndShape), alignof(SoftBodyWithMotionPropertiesAndShape))) SoftBodyWithMotionPropertiesAndShape :
+		new SoftBodyWithMotionPropertiesAndShape;
 	SoftBodyMotionProperties *mp = &bmp->mMotionProperties;
 	SoftBodyShape *shape = &bmp->mShape;
 	Body *body = bmp;
@@ -224,7 +340,7 @@ void BodyManager::FreeBody(Body *inBody) const
 {
 	JPH_ASSERT(inBody->GetID().IsInvalid(), "This function should only be called on a body that doesn't have an ID yet, use DestroyBody otherwise");
 
-	sDeleteBody(inBody);
+	sDeleteBody(inBody, mBodyStorage);
 }
 
 bool BodyManager::AddBody(Body *ioBody)
@@ -431,7 +547,7 @@ void BodyManager::DestroyBodies(const BodyID *inBodyIDs, int inNumber)
 		Body *body = RemoveBodyInternal(*b);
 
 		// Free the body
-		sDeleteBody(body);
+		sDeleteBody(body, mBodyStorage);
 	}
 
 #if defined(JPH_DEBUG) && defined(JPH_ENABLE_ASSERTS)

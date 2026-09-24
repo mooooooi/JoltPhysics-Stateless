@@ -13,6 +13,11 @@
 #include <Jolt/Physics/LargeIslandSplitter.h>
 #include <Jolt/Physics/PhysicsUpdateContext.h>
 #include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/PhysicsWorldState.h>
+
+JPH_SUPPRESS_WARNINGS_STD_BEGIN
+#include <memory>
+JPH_SUPPRESS_WARNINGS_STD_END
 
 JPH_NAMESPACE_BEGIN
 
@@ -31,9 +36,17 @@ class JPH_EXPORT PhysicsSystem : public NonCopyable
 public:
 	JPH_OVERRIDE_NEW_DELETE
 
-	/// Constructor / Destructor
-								PhysicsSystem()												: mContactManager(mPhysicsSettings) JPH_IF_ENABLE_ASSERTS(, mConstraintManager(&mBodyManager)) { }
+	/// By default, the system owns its state (the original API).
+								PhysicsSystem();
+
+	/// Bind an ECS-owned state. It must outlive this system, and must not be bound to another
+	/// PhysicsSystem at the same time. Detach by destroying this system; a new one can reattach
+	/// using Init with the same capacity and layer/filter interfaces.
+	explicit						PhysicsSystem(PhysicsWorldState &ioState);
 								~PhysicsSystem();
+
+	PhysicsWorldState &			GetWorldState()									{ return mState; }
+	const PhysicsWorldState &	GetWorldState() const							{ return mState; }
 
 	/// The maximum value that can be passed to Init for inMaxBodies.
 	static constexpr uint		cMaxBodiesLimit = BodyID::cMaxBodyIndex + 1;
@@ -152,6 +165,12 @@ public:
 
 	/// Removes a step listener
 	void						RemoveStepListener(PhysicsStepListener *inListener);
+
+	/// Recreate the derived broadphase and active body lists from the externally held world state.
+	/// Call after an ECS bulk restore, only when Update, queries and all writers have stopped.
+	/// No contacts or constraint impulses are discarded, and no activation callbacks are sent.
+	/// Not needed in the normal per-frame Update path or just before reattaching a new system.
+	void						RebuildDerivedState();
 
 	/// Simulate the system.
 	/// The world steps for a total of inDeltaTime seconds. This is divided in inCollisionSteps iterations.
@@ -333,13 +352,17 @@ private:
 	/// Number of continuous collision shape casts that need to be queued before another job is started
 	static constexpr int		cNumCCDBodiesPerJob = 4;
 
+	/// ECS-owned in the external-state path; aliases below have no per-body / per-frame copying.
+	std::unique_ptr<PhysicsWorldState> mOwnedState;
+	PhysicsWorldState &			mState;
+
 	/// Broadphase layer filter that decides if two objects can collide
 	const ObjectVsBroadPhaseLayerFilter *mObjectVsBroadPhaseLayerFilter = nullptr;
 
 	/// Object layer filter that decides if two objects can collide
 	const ObjectLayerPairFilter *mObjectLayerPairFilter = nullptr;
 
-	/// The body manager keeps track which bodies are in the simulation
+	/// Persistent body / contact / constraint state is stored outside the solver.
 	BodyManager					mBodyManager;
 
 	/// Body locking interfaces
@@ -367,7 +390,7 @@ private:
 	SimCollideBodyVsBody		mSimCollideBodyVsBody = &sDefaultSimCollideBodyVsBody;
 
 	/// Simulation settings
-	PhysicsSettings				mPhysicsSettings;
+	PhysicsSettings &			mPhysicsSettings;
 
 	/// The contact manager resolves all contacts during a simulation step
 	ContactConstraintManager	mContactManager;
@@ -388,11 +411,9 @@ private:
 	using StepListeners = Array<PhysicsStepListener *>;
 	StepListeners				mStepListeners;
 
-	/// This is the global gravity vector
-	Vec3						mGravity = Vec3(0, -9.81f, 0);
-
-	/// Previous frame's delta time of one sub step to allow scaling previous frame's constraint impulses
-	float						mPreviousStepDeltaTime = 0.0f;
+	/// World parameters affect the next step and therefore live in the external state as well.
+	Vec3 &						mGravity;
+	float &						mPreviousStepDeltaTime;
 };
 
 JPH_NAMESPACE_END

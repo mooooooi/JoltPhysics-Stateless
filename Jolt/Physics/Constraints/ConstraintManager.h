@@ -29,9 +29,23 @@ class JPH_EXPORT ConstraintManager : public NonCopyable
 public:
 	JPH_OVERRIDE_NEW_DELETE
 
+	/// ECS-owned constraint registry; holds the actual polymorphic constraint objects and their
+	/// persistent solver impulses. Never copy it with memcpy (constraints have virtual functions).
+	class JPH_EXPORT State : public NonCopyable
+	{
+	public:
+		JPH_OVERRIDE_NEW_DELETE
+
+	private:
+		friend class ConstraintManager;
+		Constraints			mConstraints;
+	};
+
+	/// The manager borrows the persistent constraint registry; locks and solver operations stay local.
 #ifdef JPH_ENABLE_ASSERTS
-	/// Constructor
-							ConstraintManager(PhysicsLockContext inContext) : mLockContext(inContext) { }
+							ConstraintManager(State &ioState, PhysicsLockContext inContext) : mLockContext(inContext), mConstraints(ioState.mConstraints) { }
+#else
+	explicit				ConstraintManager(State &ioState) : mConstraints(ioState.mConstraints) { }
 #endif // JPH_ENABLE_ASSERTS
 
 	/// Add a new constraint. This is thread safe.
@@ -93,7 +107,7 @@ private:
 #ifdef JPH_ENABLE_ASSERTS
 	PhysicsLockContext		mLockContext;
 #endif // JPH_ENABLE_ASSERTS
-	Constraints				mConstraints;
+	Constraints &			mConstraints;
 	mutable Mutex			mConstraintsMutex;
 };
 

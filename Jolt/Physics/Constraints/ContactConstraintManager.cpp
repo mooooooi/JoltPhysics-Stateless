@@ -716,13 +716,11 @@ bool ContactConstraintManager::ManifoldCache::RestoreState(const ManifoldCache &
 // ContactConstraintManager
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-ContactConstraintManager::ContactConstraintManager(const PhysicsSettings &inPhysicsSettings) :
+ContactConstraintManager::ContactConstraintManager(const PhysicsSettings &inPhysicsSettings, State &ioState) :
+	mCache(ioState.mCache),
+	mCacheWriteIdx(ioState.mCacheWriteIdx),
 	mPhysicsSettings(inPhysicsSettings)
 {
-#ifdef JPH_ENABLE_ASSERTS
-	// For the first frame mark this empty buffer as finalized
-	mCache[mCacheWriteIdx ^ 1].Finalize();
-#endif
 }
 
 ContactConstraintManager::~ContactConstraintManager()
@@ -731,7 +729,7 @@ ContactConstraintManager::~ContactConstraintManager()
 	JPH_ASSERT(mConstraintIdxToOffset == nullptr);
 }
 
-void ContactConstraintManager::Init(uint inMaxBodyPairs, uint inMaxContactConstraints)
+void ContactConstraintManager::Init(uint inMaxBodyPairs, uint inMaxContactConstraints, bool inInitializeState)
 {
 	// Limit the number of constraints so that the allocation size fits in an unsigned integer
 	mMaxConstraints = min(inMaxContactConstraints, cMaxContactConstraintsLimit);
@@ -743,9 +741,12 @@ void ContactConstraintManager::Init(uint inMaxBodyPairs, uint inMaxContactConstr
 	static_assert(cMaxManifoldSizePerConstraint < cMaxConstraintSize); // If not true, then the next line can overflow
 	uint cached_manifolds_size = mMaxConstraints * cMaxManifoldSizePerConstraint;
 
-	// Init the caches
-	mCache[0].Init(inMaxBodyPairs, mMaxConstraints, cached_manifolds_size);
-	mCache[1].Init(inMaxBodyPairs, mMaxConstraints, cached_manifolds_size);
+	// Do not reallocate the ECS-owned contact state when binding another solver to it.
+	if (inInitializeState)
+	{
+		mCache[0].Init(inMaxBodyPairs, mMaxConstraints, cached_manifolds_size);
+		mCache[1].Init(inMaxBodyPairs, mMaxConstraints, cached_manifolds_size);
+	}
 }
 
 void ContactConstraintManager::PrepareConstraintBuffer(PhysicsUpdateContext *inContext)

@@ -115,6 +115,8 @@ Why create yet another physics engine? Firstly, it has been a personal learning 
 
 ## Documentation
 
+This fork also provides an [ECS-owned physics state integration](Docs/ECSIntegration.md) (native-side ownership boundary; ECS snapshots remain the caller's responsibility). See [TODO.md](TODO.md) for the completed native-side checklist and integration limits.
+
 To get started, look at the [HelloWorld](HelloWorld/HelloWorld.cpp) example. A [HelloWorld example using CMake FetchContent](https://github.com/jrouwe/JoltPhysicsHelloWorld) is also available to show how you can integrate Jolt Physics in a CMake project.
 
 Every feature in Jolt has its own sample. [Running the Samples application](Docs/Samples.md) and browsing through the [code](https://github.com/jrouwe/JoltPhysics/tree/master/Samples/Tests) is a great way to learn about the library!
